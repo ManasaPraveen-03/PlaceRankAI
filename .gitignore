@@ -1,0 +1,19 @@
+# Node
+node_modules/
+dist/
+build/
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Env
+.env
+
+# Uploads (IMPORTANT)
+uploads/
+
+# OS
+.DS_Store
+Thumbs.db
