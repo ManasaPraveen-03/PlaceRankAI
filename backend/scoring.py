@@ -2,9 +2,17 @@ import re
 import os
 
 
-def clean_text(text):
-    return text.lower().replace("\n", " ")
+# ---------------- BASIC CLEANING ----------------
 
+def clean_text(text):
+    return re.sub(r"\s+", " ", text.lower()).strip()
+
+
+def normalize_text(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# ---------------- NAME + REGISTER NUMBER ----------------
 
 def extract_register_number_from_filename(filename):
     name = os.path.splitext(filename)[0].upper()
@@ -15,8 +23,6 @@ def extract_register_number_from_filename(filename):
     # MANASA RA2411028010049
     # MANASA-RA2411028010049
     # MANASA (RA2411028010049)
-    # manasa(RA2411028010049)
-    
     match = re.search(r"RA\d{13}", name)
 
     if match:
@@ -28,13 +34,12 @@ def extract_register_number_from_filename(filename):
 def extract_name_from_filename(filename):
     name = os.path.splitext(filename)[0]
 
-    # Remove register number if present
+    # Remove register number
     name = re.sub(r"RA\d{13}", "", name, flags=re.I)
 
-    # Remove separators
+    # Clean separators
     name = name.replace("_", " ").replace("-", " ")
-
-    # Clean extra spaces
+    name = re.sub(r"[(){}\[\]]", " ", name)
     name = re.sub(r"\s+", " ", name).strip()
 
     if name:
@@ -49,14 +54,34 @@ def extract_name(text, filename):
     if filename_name != "Name Not Found":
         return filename_name
 
+    normalized = normalize_text(text)
+
+    patterns = [
+        r"full\s*name\s*[:\-]?\s*([A-Z][A-Za-z\s.]{2,60})",
+        r"name\s*[:\-]?\s*([A-Z][A-Za-z\s.]{2,60})"
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, normalized, re.I)
+        if match:
+            name = match.group(1).strip()
+            name = re.split(
+                r"\b(gender|date|dob|department|specialization|email|mail|mobile|phone)\b",
+                name,
+                flags=re.I
+            )[0].strip()
+            if name:
+                return name.title()
+
     lines = [line.strip() for line in text.splitlines() if line.strip()]
 
     bad_words = [
         "resume", "curriculum", "vitae", "email", "phone",
-        "linkedin", "github", "portfolio", "objective"
+        "linkedin", "github", "portfolio", "objective",
+        "personal information", "academic details"
     ]
 
-    for line in lines[:10]:
+    for line in lines[:12]:
         lower = line.lower()
         if any(word in lower for word in bad_words):
             continue
@@ -88,28 +113,97 @@ def extract_register_number(text, filename):
     return "Not Found"
 
 
-def find_percentage(text, labels):
-    for label in labels:
-        pattern = rf"{label}[^0-9]*(\d{{2,3}}(?:\.\d+)?)"
-        match = re.search(pattern, text, re.I)
+# ---------------- NUMERIC EXTRACTION ----------------
+
+def find_number_near_keywords(text, keywords, min_value=0, max_value=100):
+    """
+    Extracts numbers from table-style or normal resume text.
+
+    Examples handled:
+    10th Percentage (2 decimal places) 88.60%
+    Class X 92%
+    Secondary School Percentage - 86.5
+    12th Percentage / Diploma Percentage 83.60%
+    SRMIST CGPA (Up to 3rd Semester) 9.21
+    CGPA: 9.81
+    """
+
+    normalized = normalize_text(text)
+
+    for keyword in keywords:
+        pattern = rf"{keyword}[^0-9]{{0,160}}(\d{{1,3}}(?:\.\d+)?)"
+        match = re.search(pattern, normalized, re.I)
+
         if match:
-            return float(match.group(1))
+            try:
+                value = float(match.group(1))
+                if min_value <= value <= max_value:
+                    return value
+            except ValueError:
+                pass
+
     return None
+
+
+def find_10th_percentage(text):
+    return find_number_near_keywords(
+        text,
+        [
+            r"10th\s*percentage",
+            r"10\s*percentage",
+            r"class\s*10",
+            r"class\s*x",
+            r"x\s*percentage",
+            r"secondary\s*school",
+            r"secondary",
+            r"ssc",
+            r"cbse\s*10",
+            r"icse\s*10",
+            r"10th\s*marks",
+            r"10th\s*grade"
+        ],
+        0,
+        100
+    )
+
+
+def find_12th_percentage(text):
+    return find_number_near_keywords(
+        text,
+        [
+            r"12th\s*percentage",
+            r"12\s*percentage",
+            r"class\s*12",
+            r"class\s*xii",
+            r"xii\s*percentage",
+            r"higher\s*secondary",
+            r"hsc",
+            r"senior\s*secondary",
+            r"diploma\s*percentage",
+            r"12th\s*marks",
+            r"12th\s*grade"
+        ],
+        0,
+        100
+    )
 
 
 def find_cgpa(text):
-    patterns = [
-        r"cgpa[^0-9]*(\d(?:\.\d{1,2})?)",
-        r"gpa[^0-9]*(\d(?:\.\d{1,2})?)"
-    ]
+    return find_number_near_keywords(
+        text,
+        [
+            r"srmist\s*cgpa",
+            r"current\s*cgpa",
+            r"overall\s*cgpa",
+            r"cgpa",
+            r"gpa"
+        ],
+        0,
+        10
+    )
 
-    for pattern in patterns:
-        match = re.search(pattern, text, re.I)
-        if match:
-            return float(match.group(1))
 
-    return None
-
+# ---------------- MARK SCORING ----------------
 
 def academic_percentage_score(value):
     if value is None:
@@ -139,6 +233,382 @@ def cgpa_score(value):
     return 1
 
 
+# ---------------- CATEGORY SCORING ----------------
+
+def score_github(lower):
+    marks = 0
+    strong = []
+    missing = []
+    suggestions = []
+
+    if "github" not in lower:
+        missing.append("GitHub profile missing")
+        suggestions.append("Add GitHub link and mention repositories/contributions")
+        return marks, strong, missing, suggestions
+
+    strong.append("GitHub profile mentioned")
+
+    repo_match = re.search(
+        r"(\d+)\s*(repositories|repository|repos|repo)",
+        lower
+    )
+
+    if repo_match:
+        repos = int(repo_match.group(1))
+
+        if repos > 20:
+            marks += 5
+        elif repos >= 16:
+            marks += 4
+        elif repos >= 11:
+            marks += 3
+        elif repos >= 6:
+            marks += 2
+        elif repos >= 1:
+            marks += 1
+
+        strong.append(f"GitHub repositories found: {repos}")
+    else:
+        missing.append("GitHub repository count missing")
+        suggestions.append("Mention number of GitHub repositories")
+
+    if "monthly" in lower or "per month" in lower or "contribution frequency" in lower:
+        marks += 2
+        strong.append("GitHub contribution frequency found")
+    else:
+        missing.append("Monthly GitHub contribution frequency missing")
+
+    if "community project" in lower or "open source" in lower or "community" in lower:
+        marks += 3
+        strong.append("Community/open-source project found")
+    else:
+        missing.append("Community project details missing")
+
+    if "collaboration" in lower or "collaborated" in lower or "team project" in lower:
+        marks += 5
+        strong.append("Collaboration details found")
+    else:
+        missing.append("GitHub collaboration details missing")
+
+    return min(marks, 15), strong, missing, suggestions
+
+
+def score_coding_platform(lower):
+    marks = 0
+    strong = []
+    missing = []
+    suggestions = []
+
+    platforms = [
+        "leetcode", "hackerrank", "codechef",
+        "geeksforgeeks", "gfg", "codeforces"
+    ]
+
+    if not any(platform in lower for platform in platforms):
+        missing.append("Coding platform details missing")
+        suggestions.append("Add LeetCode/HackerRank/CodeChef profile with badges and solved count")
+        return marks, strong, missing, suggestions
+
+    strong.append("Coding platform profile found")
+
+    badge_match = re.search(
+        r"(\d+)\s*(badges|badge|stars|star|recognitions|recognition)",
+        lower
+    )
+
+    if badge_match:
+        badges = int(badge_match.group(1))
+
+        if badges >= 5:
+            marks += 5
+        elif badges == 4:
+            marks += 4
+        elif badges == 3:
+            marks += 3
+        elif badges == 2:
+            marks += 2
+        elif badges == 1:
+            marks += 1
+
+        strong.append(f"Coding badges/recognitions found: {badges}")
+    else:
+        missing.append("Coding badges/recognitions missing")
+
+    solved_match = re.search(
+        r"(\d+)\s*(medium|difficult|hard|problems|questions)",
+        lower
+    )
+
+    if solved_match:
+        solved = int(solved_match.group(1))
+
+        if solved > 20:
+            marks += 5
+        elif solved >= 16:
+            marks += 4
+        elif solved >= 11:
+            marks += 3
+        elif solved >= 6:
+            marks += 2
+        elif solved >= 1:
+            marks += 1
+
+        strong.append(f"Coding questions/problems found: {solved}")
+    else:
+        missing.append("Medium/difficult questions solved count missing")
+        suggestions.append("Mention number of medium/difficult coding questions solved")
+
+    return min(marks, 10), strong, missing, suggestions
+
+
+def score_internship(lower):
+    marks = 0
+    strong = []
+    missing = []
+    suggestions = []
+
+    has_internship = (
+        "internship" in lower or
+        "intern" in lower or
+        "industrial training" in lower or
+        "training" in lower
+    )
+
+    if not has_internship:
+        missing.append("Internship missing")
+        suggestions.append("Add internship details with company name and duration")
+        return marks, strong, missing, suggestions
+
+    strong.append("Internship experience found")
+
+    if "iit" in lower or "nit" in lower:
+        marks = max(marks, 5)
+    elif "srm placement" in lower or "placement process" in lower:
+        marks = max(marks, 5)
+    elif "fortune 500" in lower:
+        marks = max(marks, 4)
+    elif "company" in lower or "startup" in lower or "industrial training" in lower:
+        marks = max(marks, 3)
+    else:
+        marks = max(marks, 2)
+
+    if (
+        "3 months" in lower or
+        "three months" in lower or
+        "4 months" in lower or
+        "5 months" in lower or
+        "6 months" in lower
+    ):
+        marks = max(marks, 5)
+        strong.append("Internship duration is 3 months or more")
+    elif (
+        "28 days" in lower or
+        "4-week" in lower or
+        "4 week" in lower or
+        "1 month" in lower or
+        "2 months" in lower
+    ):
+        marks = max(marks, 2)
+        missing.append("Internship duration is less than 3 months")
+        suggestions.append("Add internship of minimum 3 months for better score")
+
+    if "paid" in lower:
+        marks += 1
+        strong.append("Paid internship found")
+
+    return min(marks, 10), strong, missing, suggestions
+
+
+def score_certifications(lower):
+    marks = 0
+    strong = []
+    missing = []
+    suggestions = []
+
+    cert_keywords = {
+        "cisco": 5,
+        "ccna": 5,
+        "ccnp": 5,
+        "mcna": 5,
+        "mcnp": 5,
+        "matlab": 5,
+        "redhat": 5,
+        "ibm": 5,
+        "nptel": 3,
+        "coursera": 2,
+        "aws": 5,
+        "azure": 5,
+        "java": 1,
+        "python": 1,
+        "c++": 1,
+        "c programming": 1,
+        "udemy": 0.5
+    }
+
+    found = []
+
+    for key, value in cert_keywords.items():
+        if key in lower:
+            marks += value
+            found.append(key.upper())
+
+    if found:
+        strong.append("Certifications found: " + ", ".join(found[:5]))
+    else:
+        missing.append("Certifications missing")
+        suggestions.append("Add certifications like NPTEL, Cisco, AWS, Azure, Coursera")
+
+    return min(marks, 15), strong, missing, suggestions
+
+
+def score_projects(lower):
+    strong = []
+    missing = []
+    suggestions = []
+
+    if "project" not in lower and "projects" not in lower:
+        missing.append("Projects missing")
+        suggestions.append("Add at least 2 to 3 good academic/technical projects")
+        return 0, strong, missing, suggestions
+
+    strong.append("Projects found")
+
+    if "iit" in lower or "nit" in lower or "drdo" in lower:
+        return 5, strong, missing, suggestions
+
+    if "government" in lower:
+        return 4, strong, missing, suggestions
+
+    if (
+        "web application" in lower or
+        "mobile application" in lower or
+        "android" in lower or
+        "react" in lower or
+        "flask" in lower or
+        "node" in lower
+    ):
+        return 3, strong, missing, suggestions
+
+    return 2, strong, missing, suggestions
+
+
+def score_fsd(lower):
+    fsd_words = [
+        "full stack", "react", "node", "express",
+        "mysql", "mongodb", "backend", "frontend",
+        "flask", "django", "api"
+    ]
+
+    count = sum(1 for word in fsd_words if word in lower)
+
+    if count >= 3:
+        return 5, ["Full-stack development experience found"], [], []
+
+    return (
+        0,
+        [],
+        ["Full-stack project not clear"],
+        ["Mention one full-stack project with frontend, backend and database"]
+    )
+
+
+def score_hackathon(lower):
+    strong = []
+    missing = []
+    suggestions = []
+
+    if "hackathon" not in lower and "coding competition" not in lower:
+        missing.append("Hackathon participation missing")
+        suggestions.append("Add hackathons or coding competitions participated/won")
+        return 0, strong, missing, suggestions
+
+    strong.append("Hackathon/coding competition found")
+
+    if "first prize" in lower or "winner" in lower:
+        return 5, strong, missing, suggestions
+
+    if "second prize" in lower or "runner" in lower:
+        return 4, strong, missing, suggestions
+
+    if "third prize" in lower or "finals" in lower:
+        return 3, strong, missing, suggestions
+
+    return 2, strong, missing, suggestions
+
+
+def score_inhouse(lower):
+    if (
+        "faculty" in lower or
+        "srmist" in lower or
+        "under professor" in lower or
+        "under faculty" in lower or
+        "faculty mentor" in lower
+    ):
+        return 4, ["In-house/faculty project found"], [], []
+
+    return (
+        0,
+        [],
+        ["In-house faculty project missing"],
+        ["Mention any project done under faculty guidance"]
+    )
+
+
+def score_membership(lower):
+    bodies = ["ieee", "acm", "iete", "iet", "iei", "csi", "iste"]
+
+    if any(body in lower for body in bodies):
+        return 2, ["Professional body membership found"], [], []
+
+    return (
+        0,
+        [],
+        ["Professional body membership missing"],
+        ["Add IEEE/ACM/CSI/ISTE/IEI membership if available"]
+    )
+
+
+def score_ccc(lower):
+    match = re.search(r"ccc\s*rank[^0-9]*(\d+)", lower)
+
+    if not match:
+        return 0, [], ["CCC rank missing"], ["Add CCC rank if available"]
+
+    rank = int(match.group(1))
+
+    if rank <= 20:
+        marks = 10
+    elif rank <= 30:
+        marks = 9
+    elif rank <= 40:
+        marks = 8
+    elif rank <= 50:
+        marks = 7
+    elif rank <= 99:
+        marks = 6
+    elif rank <= 100:
+        marks = 5
+    elif rank <= 125:
+        marks = 3
+    elif rank <= 150:
+        marks = 2
+    else:
+        marks = 1
+
+    return marks, ["CCC rank found"], [], []
+
+
+def add_category_result(result, score, strong, missing, suggestions):
+    marks, s, m, sug = result
+    score += marks
+    strong.extend(s)
+    missing.extend(m)
+    suggestions.extend(sug)
+    return score
+
+
+# ---------------- MAIN FUNCTION ----------------
+
 def score_resume(text, filename):
     lower = clean_text(text)
 
@@ -154,8 +624,8 @@ def score_resume(text, filename):
         missing.append("Register number missing")
         suggestions.append("Rename file as YOUR NAME - YOUR REGISTER NUMBER")
 
-    tenth = find_percentage(text, ["10th", "class 10", "ssc", "secondary"])
-    twelfth = find_percentage(text, ["12th", "class 12", "hsc", "higher secondary"])
+    tenth = find_10th_percentage(text)
+    twelfth = find_12th_percentage(text)
     cgpa = find_cgpa(text)
 
     tenth_marks = academic_percentage_score(tenth)
@@ -164,222 +634,41 @@ def score_resume(text, filename):
 
     score += tenth_marks + twelfth_marks + cgpa_marks
 
-    if tenth:
-        strong.append("10th percentage found")
+    if tenth is not None:
+        strong.append(f"10th percentage found: {tenth}%")
     else:
         missing.append("10th percentage missing")
-        suggestions.append("Add 10th percentage")
+        suggestions.append("Add 10th percentage / Class X / SSC percentage")
 
-    if twelfth:
-        strong.append("12th percentage found")
+    if twelfth is not None:
+        strong.append(f"12th percentage found: {twelfth}%")
     else:
         missing.append("12th percentage missing")
-        suggestions.append("Add 12th percentage")
+        suggestions.append("Add 12th percentage / HSC / Higher Secondary percentage")
 
-    if cgpa:
-        strong.append("CGPA found")
+    if cgpa is not None:
+        strong.append(f"CGPA found: {cgpa}")
     else:
         missing.append("CGPA missing")
         suggestions.append("Mention current CGPA clearly")
 
-    github_marks = 0
-    if "github" in lower:
-        github_marks += 5
-        strong.append("GitHub profile mentioned")
-
-        repo_match = re.search(r"(\d+)\s*(repositories|repos|projects)", lower)
-        if repo_match:
-            repos = int(repo_match.group(1))
-            if repos > 20:
-                github_marks += 5
-            elif repos >= 16:
-                github_marks += 4
-            elif repos >= 11:
-                github_marks += 3
-            elif repos >= 6:
-                github_marks += 2
-            else:
-                github_marks += 1
-
-        if "collaboration" in lower or "collaborated" in lower or "team project" in lower:
-            github_marks += 3
-
-        if "open source" in lower or "community" in lower:
-            github_marks += 2
-    else:
-        missing.append("GitHub profile missing")
-        suggestions.append("Add GitHub link and mention repositories/contributions")
-
-    score += min(github_marks, 15)
-
-    coding_marks = 0
-    platforms = ["leetcode", "hackerrank", "codechef", "geeksforgeeks", "gfg", "codeforces"]
-
-    if any(p in lower for p in platforms):
-        strong.append("Coding platform profile found")
-        coding_marks += 3
-
-        badge_match = re.search(r"(\d+)\s*(badges|badge|stars|recognitions)", lower)
-        if badge_match:
-            badges = int(badge_match.group(1))
-            coding_marks += min(badges, 5)
-
-        solved_match = re.search(r"(\d+)\s*(problems|questions|medium|difficult)", lower)
-        if solved_match:
-            solved = int(solved_match.group(1))
-            if solved > 20:
-                coding_marks += 5
-            elif solved >= 16:
-                coding_marks += 4
-            elif solved >= 11:
-                coding_marks += 3
-            elif solved >= 6:
-                coding_marks += 2
-            else:
-                coding_marks += 1
-    else:
-        missing.append("Coding platform details missing")
-        suggestions.append("Add LeetCode/HackerRank/CodeChef profile with badges and solved count")
-
-    score += min(coding_marks, 10)
-
-    internship_marks = 0
-    if "internship" in lower or "intern" in lower:
-        strong.append("Internship experience found")
-
-        if "iit" in lower or "nit" in lower:
-            internship_marks += 5
-        elif "fortune 500" in lower:
-            internship_marks += 4
-        elif "placement process" in lower or "srm placement" in lower:
-            internship_marks += 5
-        elif "company" in lower or "startup" in lower:
-            internship_marks += 3
-
-        if "3 months" in lower or "three months" in lower:
-            internship_marks += 3
-        elif "1 month" in lower or "2 months" in lower:
-            internship_marks += 2
-
-        if "paid" in lower:
-            internship_marks += 1
-    else:
-        missing.append("Internship missing")
-        suggestions.append("Add internship details with company name and duration")
-
-    score += min(internship_marks, 10)
-
-    cert_marks = 0
-    cert_keywords = {
-        "cisco": 5, "ccna": 5, "ccnp": 5, "redhat": 5, "ibm": 5,
-        "nptel": 3, "coursera": 2, "java": 1, "python": 1,
-        "c++": 1, "c programming": 1, "udemy": 0.5,
-        "azure": 2, "aws": 2
-    }
-
-    for key, value in cert_keywords.items():
-        if key in lower:
-            cert_marks += value
-
-    if cert_marks > 0:
-        strong.append("Certifications found")
-    else:
-        missing.append("Certifications missing")
-        suggestions.append("Add certifications like NPTEL, Cisco, AWS, Azure, Coursera")
-
-    score += min(cert_marks, 15)
-
-    project_marks = 0
-    if "project" in lower or "projects" in lower:
-        strong.append("Projects found")
-        if "iit" in lower or "nit" in lower or "drdo" in lower:
-            project_marks = 5
-        elif "government" in lower:
-            project_marks = 4
-        elif "web application" in lower or "mobile application" in lower or "android" in lower:
-            project_marks = 3
-        else:
-            project_marks = 2
-    else:
-        missing.append("Projects missing")
-        suggestions.append("Add at least 2 to 3 good academic/technical projects")
-
-    score += project_marks
-
-    fsd_words = ["full stack", "react", "node", "express", "mysql", "mongodb", "backend", "frontend"]
-    if sum(1 for word in fsd_words if word in lower) >= 3:
-        score += 5
-        strong.append("Full-stack development experience found")
-    else:
-        missing.append("Full-stack project not clear")
-        suggestions.append("Mention one full-stack project with frontend, backend and database")
-
-    hack_marks = 0
-    if "hackathon" in lower or "coding competition" in lower:
-        strong.append("Hackathon/coding competition found")
-        if "first prize" in lower or "winner" in lower:
-            hack_marks = 5
-        elif "second prize" in lower or "runner" in lower:
-            hack_marks = 4
-        elif "third prize" in lower:
-            hack_marks = 3
-        else:
-            hack_marks = 2
-    else:
-        missing.append("Hackathon participation missing")
-        suggestions.append("Add hackathons or coding competitions participated/won")
-
-    score += min(hack_marks, 10)
-
-    if "faculty" in lower or "srmist" in lower or "under professor" in lower:
-        score += 4
-        strong.append("In-house/faculty project found")
-    else:
-        missing.append("In-house faculty project missing")
-        suggestions.append("Mention any project done under faculty guidance")
-
-    bodies = ["ieee", "acm", "iete", "iet", "csi", "iste"]
-    if any(body in lower for body in bodies):
-        score += 2
-        strong.append("Professional body membership found")
-    else:
-        missing.append("Professional body membership missing")
-        suggestions.append("Add IEEE/ACM/CSI/ISTE membership if available")
-
-    ccc_match = re.search(r"ccc\s*rank[^0-9]*(\d+)", lower)
-    if ccc_match:
-        rank = int(ccc_match.group(1))
-
-        if rank <= 20:
-            score += 10
-        elif rank <= 30:
-            score += 9
-        elif rank <= 40:
-            score += 8
-        elif rank <= 50:
-            score += 7
-        elif rank <= 99:
-            score += 6
-        elif rank <= 100:
-            score += 5
-        elif rank <= 125:
-            score += 3
-        elif rank <= 150:
-            score += 2
-        else:
-            score += 1
-
-        strong.append("CCC rank found")
-    else:
-        missing.append("CCC rank missing")
-        suggestions.append("Add CCC rank if available")
+    score = add_category_result(score_github(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_coding_platform(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_internship(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_certifications(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_projects(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_fsd(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_hackathon(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_inhouse(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_membership(lower), score, strong, missing, suggestions)
+    score = add_category_result(score_ccc(lower), score, strong, missing, suggestions)
 
     return {
         "name": name,
         "registerNumber": reg_no,
         "fileName": filename,
         "score": round(min(score, 100), 2),
-        "strongAreas": strong[:5],
-        "missingAreas": missing[:6],
-        "suggestions": suggestions[:6]
+        "strongAreas": strong[:7],
+        "missingAreas": missing[:7],
+        "suggestions": suggestions[:7]
     }
